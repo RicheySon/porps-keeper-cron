@@ -1,0 +1,22 @@
+name: porps keeper tick
+# Off-box trigger for the Porps Markets keeper. Calls the keeper endpoint on Vercel, which opens the
+# current 1h / 15m (and on-demand 5m) rounds and settles expired ones. Market ids are deterministic per
+# window, so overlapping calls from the box keeper, the web app, or this job can never open a round twice.
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch: {}
+concurrency:
+  group: porps-keeper
+  cancel-in-progress: false
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: ping keeper (twice, 45s apart, so one slow tick cannot leave a gap)
+        run: |
+          for i in 1 2; do
+            curl -sS --max-time 75 --retry 2 --retry-delay 5 -w "\nHTTP %{http_code}\n" "https://porps-markets.vercel.app/api/keeper" || true
+            [ "$i" = 1 ] && sleep 45
+          done
