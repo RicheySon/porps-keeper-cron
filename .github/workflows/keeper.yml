@@ -1,57 +1,68 @@
 name: porps keeper tick
+# Off-box trigger for the Porps Markets keeper. Keeps https://porps-markets.vercel.app/api/keeper pinged
+# around the clock, so rounds keep opening and settling even when the box keeper is paused.
+#
+# Each run pings the keeper about every 60-75 s for ~5h15m, then dispatches the next run of this same
+# workflow before it exits (workflow_dispatch from GITHUB_TOKEN does start a new run). The schedule
+# is a fallback in case a chain ever breaks: while a loop run is active, a scheduled run just waits in
+# the concurrency queue and starts when the loop run ends.
+#
+# Market ids are deterministic per window, so overlapping calls from the box keeper, the web app, or
+# this job can never open a round twice. No secrets: the keeper key lives in the Vercel project env.
 on:
-schedule:
-- cron: '*/30 * * * *'
-workflow_dispatch: {}
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch: {}
 
 permissions:
-actions: write
-contents: read
+  actions: write
+  contents: read
 
 concurrency:
-group: porps-keeper-loop
-cancel-in-progress: false
+  group: porps-keeper-loop
+  cancel-in-progress: false
 
 jobs:
-loop:
-runs-on: ubuntu-latest
-timeout-minutes: 340
-steps:
-- name: ping keeper about every 60-75 s for ~5h15m
-run: |
-set -u
-end=$(( $(date +%s) + 315 * 60 ))
-n=0; ok=0
-while [ "$(date +%s)" -lt "$end" ]; do
-n=$((n + 1))
-out=$(curl -sS -m 55 -w " HTTP:%{http_code} TIME:%{time_total}s" https://porps-markets.vercel.app/api/keeper 2>&1 || true)
-echo "$(date -u +%FT%TZ) ping $n: $(echo "$out" | tr '\n' ' ' | cut -c1-300)"
-case "$out" in *"HTTP:200"*) ok=$((ok + 1));; esac
-sleep 70
-done
-echo "done: $ok of $n pings returned HTTP 200"
+  loop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - name: ping keeper about every 60-75 s for ~5h15m
+        run: |
+          set -u
+          end=$(( $(date +%s) + 315 * 60 ))
+          n=0; ok=0
+          while [ "$(date +%s)" -lt "$end" ]; do
+            n=$((n + 1))
+            out=$(curl -sS -m 55 -w " HTTP:%{http_code} TIME:%{time_total}s" https://porps-markets.vercel.app/api/keeper 2>&1 || true)
+            echo "$(date -u +%FT%TZ) ping $n: $(echo "$out" | tr '\n' ' ' | cut -c1-300)"
+            case "$out" in *"HTTP:200"*) ok=$((ok + 1));; esac
+            sleep 70
+          done
+          echo "done: $ok of $n pings returned HTTP 200"
 
-- name: start the next loop run
-if: always()
-env:
-GH_TOKEN: ${{ github.token }}
-run: |
-queued=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/keeper.yml/runs?status=queued&per_page=20" \
---jq "[.workflow_runs[] | select(.id != ${GITHUB_RUN_ID})] | length" 2>/dev/null || echo 0)
-pending=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/keeper.yml/runs?status=pending&per_page=20" \
---jq "[.workflow_runs[] | select(.id != ${GITHUB_RUN_ID})] | length" 2>/dev/null || echo 0)
-waiting=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/keeper.yml/runs?status=waiting&per_page=20" \
---jq "[.workflow_runs[] | select(.id != ${GITHUB_RUN_ID})] | length" 2>/dev/null || echo 0)
-if [ "$((queued + pending + waiting))" -gt 0 ]; then
-echo "another run is already queued; leaving the chain to it"
-exit 0
-fi
-for i in 1 2 3; do
-if gh workflow run keeper.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"; then
-echo "dispatched the next loop run"
-exit 0
-fi
-echo "dispatch attempt $i failed; retrying"
-sleep 10
-done
-echo "::warning::could not dispatch the next loop run; the 30-minute schedule will restart it"
+      - name: start the next loop run
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # If another run of this workflow is already queued, it will take over, so don't queue a second one.
+          queued=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/keeper.yml/runs?status=queued&per_page=20" \
+            --jq "[.workflow_runs[] | select(.id != ${GITHUB_RUN_ID})] | length" 2>/dev/null || echo 0)
+          pending=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/keeper.yml/runs?status=pending&per_page=20" \
+            --jq "[.workflow_runs[] | select(.id != ${GITHUB_RUN_ID})] | length" 2>/dev/null || echo 0)
+          waiting=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/keeper.yml/runs?status=waiting&per_page=20" \
+            --jq "[.workflow_runs[] | select(.id != ${GITHUB_RUN_ID})] | length" 2>/dev/null || echo 0)
+          if [ "$((queued + pending + waiting))" -gt 0 ]; then
+            echo "another run is already queued; leaving the chain to it"
+            exit 0
+          fi
+          for i in 1 2 3; do
+            if gh workflow run keeper.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"; then
+              echo "dispatched the next loop run"
+              exit 0
+            fi
+            echo "dispatch attempt $i failed; retrying"
+            sleep 10
+          done
+          echo "::warning::could not dispatch the next loop run; the 30-minute schedule will restart it"
